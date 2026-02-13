@@ -1,65 +1,86 @@
 # LLM Text Generation API
 
-A production-ready REST API for text generation, built with FastAPI and Hugging Face Transformers. This project demonstrates end-to-end ML model serving—from loading a pre-trained language model to exposing it via a containerized API with proper validation, error handling, and CI/CD.
+[![CI/CD Pipeline](https://github.com/imadniz/llm-api/actions/workflows/ci.yml/badge.svg)](https://github.com/imadniz/llm-api/actions/workflows/ci.yml)
+
+A production-ready REST API for text generation, built with FastAPI and Hugging Face Transformers.
 
 ## Why This Project?
 
 Most ML tutorials stop at model training. In production, you need to actually *serve* that model—handle concurrent requests, validate inputs, manage latency, and deploy reliably. This project covers that gap:
 
-- **Model Serving**: Loads DistilGPT-2 (82M parameters) with efficient caching
-- **API Design**: Clean REST endpoints with request validation and structured responses
-- **Production Patterns**: Health checks, logging, error handling, Docker containerization
-- **Testing & CI/CD**: Automated tests running on every push via GitHub Actions
+| Challenge | Solution |
+|-----------|----------|
+| Model loading is slow | `lru_cache` loads once, serves from memory |
+| Bad inputs crash inference | Pydantic validates before model sees data |
+| Deployment is manual | Docker + GitHub Actions CI/CD |
+| No observability | Health checks, latency tracking, structured logging |
 
-## Demo
+## Results
+
+### API Response
 
 ```bash
 curl -X POST http://localhost:8000/generate \
   -H "Content-Type: application/json" \
-  -d '{"prompt": "The future of AI is", "max_tokens": 30}'
+  -d '{"prompt": "Machine learning is transforming", "max_tokens": 40}'
 ```
 
 ```json
 {
-  "generated_text": "The future of AI is in the hands of the people who build it...",
-  "prompt": "The future of AI is",
-  "tokens_generated": 30,
-  "latency_ms": 742.15,
+  "generated_text": "Machine learning is transforming a way to create a better experience.",
+  "prompt": "Machine learning is transforming",
+  "tokens_generated": 40,
+  "latency_ms": 1012.51,
   "model": "distilgpt2"
 }
 ```
 
+### Performance
+
+| Metric | Value |
+|--------|-------|
+| Model | DistilGPT-2 (82M params) |
+| Cold start | ~16s |
+| Inference (40 tokens) | ~1000ms on CPU |
+| Memory | ~500MB |
+
+### Test Suite
+
+```
+tests/test_api.py::TestHealthEndpoint::test_health_returns_200 PASSED
+tests/test_api.py::TestHealthEndpoint::test_health_response_schema PASSED
+tests/test_api.py::TestGenerateEndpoint::test_generate_basic PASSED
+tests/test_api.py::TestGenerateEndpoint::test_generate_empty_prompt_fails PASSED
+tests/test_api.py::TestGenerateEndpoint::test_generate_invalid_temperature PASSED
+tests/test_api.py::TestRootEndpoint::test_root_returns_info PASSED
+
+6 passed in 2.69s
+```
+
 ## Quick Start
 
-### Option 1: Local Development
+### Local Development
 
 ```bash
-# Clone the repo
 git clone https://github.com/imadniz/llm-api.git
 cd llm-api
 
-# Create virtual environment
 python -m venv venv
 venv\Scripts\activate  # Windows
 source venv/bin/activate  # Mac/Linux
 
-# Install dependencies
 pip install -r requirements.txt
-
-# Run the server (downloads model on first run ~350MB)
 uvicorn app.main:app --reload
 ```
 
-Open http://localhost:8000/docs for interactive API documentation.
+Open http://localhost:8000/docs for interactive Swagger UI.
 
-### Option 2: Docker
+### Docker
 
 ```bash
 docker build -t llm-api .
 docker run -p 8000:8000 llm-api
 ```
-
-The Docker image pre-downloads the model during build for faster cold starts.
 
 ## API Reference
 
@@ -71,12 +92,10 @@ Generate text continuation from a prompt.
 |-----------|------|---------|-------|-------------|
 | `prompt` | string | required | 1-1000 chars | Input text to continue |
 | `max_tokens` | int | 50 | 1-200 | Maximum tokens to generate |
-| `temperature` | float | 0.7 | 0.1-2.0 | Higher = more creative, lower = more focused |
+| `temperature` | float | 0.7 | 0.1-2.0 | Higher = more creative |
 | `top_p` | float | 0.9 | 0.1-1.0 | Nucleus sampling threshold |
 
 ### `GET /health`
-
-Returns model status for container orchestration and load balancers.
 
 ```json
 {
@@ -86,42 +105,77 @@ Returns model status for container orchestration and load balancers.
 }
 ```
 
+## Architecture
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                        Client                                │
+└─────────────────────────┬───────────────────────────────────┘
+                          │ HTTP POST /generate
+                          ▼
+┌─────────────────────────────────────────────────────────────┐
+│                      FastAPI                                 │
+│  ┌─────────────────────────────────────────────────────┐    │
+│  │              Pydantic Validation                     │    │
+│  │  • prompt: 1-1000 chars                             │    │
+│  │  • temperature: 0.1-2.0                             │    │
+│  │  • max_tokens: 1-200                                │    │
+│  └─────────────────────────────────────────────────────┘    │
+└─────────────────────────┬───────────────────────────────────┘
+                          │
+                          ▼
+┌─────────────────────────────────────────────────────────────┐
+│                   Model Service                              │
+│  ┌─────────────────────────────────────────────────────┐    │
+│  │            @lru_cache(maxsize=1)                    │    │
+│  │  • Loads model once on first request                │    │
+│  │  • Keeps in memory for subsequent requests          │    │
+│  └─────────────────────────────────────────────────────┘    │
+│  ┌─────────────────────────────────────────────────────┐    │
+│  │              DistilGPT-2 (82M params)               │    │
+│  │  • Tokenize input                                   │    │
+│  │  • Generate with temperature/top_p                  │    │
+│  │  • Decode output                                    │    │
+│  └─────────────────────────────────────────────────────┘    │
+└─────────────────────────┬───────────────────────────────────┘
+                          │
+                          ▼
+┌─────────────────────────────────────────────────────────────┐
+│                     Response                                 │
+│  {                                                          │
+│    "generated_text": "...",                                 │
+│    "tokens_generated": 40,                                  │
+│    "latency_ms": 1012.51                                    │
+│  }                                                          │
+└─────────────────────────────────────────────────────────────┘
+```
+
 ## Project Structure
 
 ```
 llm-api/
 ├── app/
 │   ├── __init__.py
-│   └── main.py          # FastAPI app, endpoints, model loading
+│   └── main.py           # FastAPI app, model loading, endpoints
 ├── tests/
-│   └── test_api.py      # API tests
+│   └── test_api.py       # 6 test cases
 ├── .github/
 │   └── workflows/
-│       └── ci.yml       # GitHub Actions pipeline
-├── Dockerfile
+│       └── ci.yml        # GitHub Actions CI/CD
+├── Dockerfile            # Container with pre-loaded model
 ├── requirements.txt
 └── README.md
 ```
 
-## Architecture Decisions
+## Tech Stack
 
-**Why DistilGPT-2?**  
-Small enough (82M params) to run on CPU with reasonable latency, but still demonstrates real LLM serving patterns. Easy to swap for larger models.
-
-**Why `lru_cache` for model loading?**  
-Ensures the model loads once and stays in memory across requests. No cold start penalty after the first request.
-
-**Why Pydantic validation?**  
-Catches bad inputs (empty prompts, out-of-range temperatures) before they hit the model, returning clear 422 errors.
-
-## Performance
-
-| Metric | Value |
-|--------|-------|
-| Model | DistilGPT-2 (82M params) |
-| Cold start | ~15-20s (model loading) |
-| Inference (50 tokens) | ~500-900ms on CPU |
-| Memory usage | ~500MB |
+- **Python 3.11**
+- **FastAPI** - Async web framework with automatic OpenAPI docs
+- **Hugging Face Transformers** - Model loading and inference
+- **PyTorch** - ML backend
+- **Pydantic** - Request/response validation
+- **Docker** - Containerization
+- **GitHub Actions** - CI/CD
 
 ## Running Tests
 
@@ -130,15 +184,6 @@ set PYTHONPATH=.  # Windows
 export PYTHONPATH=.  # Mac/Linux
 pytest
 ```
-
-## Tech Stack
-
-- **Python 3.11**
-- **FastAPI** - Modern async web framework
-- **Hugging Face Transformers** - Model loading and inference
-- **PyTorch** - ML backend
-- **Docker** - Containerization
-- **GitHub Actions** - CI/CD
 
 ## License
 
